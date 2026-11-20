@@ -1098,6 +1098,37 @@ describe('capture lifecycle', () => {
 		},
 	);
 
+	it('preserves capture frame cadence with a buffered audio input', async () => {
+		const root = join(tmpdir(), `capture-lifecycle-${crypto.randomUUID()}`);
+		roots.push(root);
+		const supervisor = {
+			start: vi
+				.fn()
+				.mockResolvedValueOnce(process())
+				.mockResolvedValueOnce(process())
+				.mockResolvedValueOnce(process(0))
+				.mockResolvedValueOnce(process(0))
+				.mockResolvedValueOnce(process()),
+		};
+		const worker = new CaptureWorker('synchronized', options(root), {
+			supervisor: supervisor as unknown as ProcessSupervisor,
+			sleep: async () => undefined,
+		});
+
+		await worker.initialize();
+		await worker.startCapture();
+
+		const args = supervisor.start.mock.calls.at(-1)?.[1] as string[];
+		expect(
+			args.filter((arg) => arg === '-use_wallclock_as_timestamps'),
+		).toHaveLength(1);
+		expect(args.slice(args.indexOf('-thread_queue_size'), args.indexOf('-thread_queue_size') + 4))
+			.toEqual(['-thread_queue_size', '512', '-f', 'pulse']);
+		expect(args).toContain('aresample=async=1000:first_pts=0');
+		expect(args).toContain('fps=30,setpts=N/(30*TB)');
+		await worker.stop();
+	});
+
 	it('rolls back every started service when setup exits non-zero', async () => {
 		const root = join(tmpdir(), `capture-lifecycle-${crypto.randomUUID()}`);
 		roots.push(root);

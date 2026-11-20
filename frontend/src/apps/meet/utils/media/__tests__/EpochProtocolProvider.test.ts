@@ -1,3 +1,6 @@
+// @vitest-environment node
+// MLS uses native Web Crypto. Keep its BufferSource values outside jsdom's realm.
+
 import { getGroupMembers } from "ts-mls/clientState.js";
 import { describe, expect, it } from "vitest";
 import { TsMlsEpochProtocolProvider } from "../EpochProtocolProvider";

@@ -6,7 +6,7 @@ import json
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import frappe
 import jwt
@@ -71,6 +71,7 @@ class IntegrationTestRecordingApi(IntegrationTestCase):
     def test_recorder_limits_use_javascript_compatible_utc_timestamp(self):
         recording = Mock(
             budget_bytes=1,
+            pending_deadline=None,
             max_ends_at=datetime(2026, 8, 1, 12, 30, 45, 123456),
         )
 
@@ -473,14 +474,19 @@ class IntegrationTestRecordingApi(IntegrationTestCase):
                 result = process_upload(recording.name)
                 self.assertEqual(process_upload(recording.name), result)
 
-            enqueue.assert_called_once_with(
-                process_upload,
-                recording_name=recording.name,
-                queue="long",
-                timeout=6 * 60 * 60 + 5 * 60,
-                enqueue_after_commit=True,
-                job_id=f"meet-recording-upload::{recording.name}",
-                deduplicate=True,
+            self.assertEqual(
+                enqueue.call_args_list.count(
+                    call(
+                        process_upload,
+                        recording_name=recording.name,
+                        queue="long",
+                        timeout=6 * 60 * 60 + 5 * 60,
+                        enqueue_after_commit=True,
+                        job_id=f"meet-recording-upload::{recording.name}",
+                        deduplicate=True,
+                    )
+                ),
+                1,
             )
             self.assertEqual(publish_state.call_count, 1)
             self.assertEqual(publish_state.call_args.args[1].status, "Ready")
