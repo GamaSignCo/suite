@@ -4,7 +4,7 @@ from pathlib import Path
 import frappe
 import mimemapper
 from frappe.core.doctype.file.file import File as FrappeFile
-from frappe.utils import get_files_path, now
+from frappe.utils import get_files_path, get_url, now
 
 from suite.drive.api.activity import create_new_activity_log
 from suite.drive.api.files import get_file_type
@@ -101,7 +101,10 @@ class File(FrappeFile):
         # checks, but `get_local_path` resolves any url against the site folder, so `..`
         # reaches a file no holder lookup can find. storage_key undoes a second layer of
         # quoting, and the framework strips the site url after this check.
-        url = self.file_url[len(self.get_site_url_prefix()) :]
+        url = self.file_url
+        site_url = get_url()
+        if url.startswith(site_url + "/"):
+            url = url[len(site_url) :]
         if ".." in storage_key(url).split("/"):
             frappe.throw("The File URL you've entered is incorrect", frappe.ValidationError)
         # Drive's uploads skip this method. A fetch url that no row holds names a bucket
@@ -338,13 +341,26 @@ class File(FrappeFile):
         """
         Move file to a new folder.
         """
+        from suite.drive.api.storage import (
+            acquire_owner_storage_lock,
+            personal_storage_owner,
+            subtree_bytes,
+            validate_quota,
+        )
+
+        new_parent = new_parent or get_user_folder().name
+        if not user_has_permission(new_parent, "upload") or not user_has_permission(self, "write"):
+            frappe.throw("You don't have permission to move this file.", frappe.PermissionError)
+        old_quota_owner = personal_storage_owner(self.folder)
+        new_quota_owner = personal_storage_owner(new_parent)
+        if new_quota_owner and new_quota_owner != old_quota_owner:
+            acquire_owner_storage_lock(new_quota_owner)
         # Row lock BEFORE any disk transfer: WebDAV promotion and settlement
         # serialize on this lock, and a relocation whose disk op ran outside
         # it was observable mid-flight — old bytes already carried while the
         # row still pointed at the source (see webdav/put.py). Lock order
         # stays globally consistent: row first, folder rollups after.
         frappe.db.get_value("File", self.name, "name", for_update=True)
-        new_parent = new_parent or get_user_folder().name
 
         if new_parent == self.name:
             frappe.throw(
@@ -363,6 +379,11 @@ class File(FrappeFile):
             frappe.throw(
                 "Cannot move into itself",
                 ValueError,
+            )
+        if new_quota_owner and new_quota_owner != old_quota_owner:
+            validate_quota(
+                incoming_size=subtree_bytes(self.name) if self.is_folder else self.file_size or 0,
+                folder=new_parent,
             )
 
         # Sanctioned rename: move() owns the disk move below, so let validate

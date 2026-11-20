@@ -101,6 +101,7 @@ class TestWebDAVLogging(IntegrationTestCase):
     def test_server_errors_log_at_error_level(self):
         from suite.drive.webdav import dispatch as dispatch_module
 
+        cleanup_user = frappe.session.user
         log_filter = {"method": "WebDAV PROPFIND /dav/Home"}
         delete_error_logs(log_filter)
         try:
@@ -111,6 +112,7 @@ class TestWebDAVLogging(IntegrationTestCase):
             ):
                 dispatch("PROPFIND", "/dav/Home", user=USER, password=PASSWORD)
         finally:
+            frappe.set_user(cleanup_user)
             delete_error_logs(log_filter)
 
         self.assertEqual(len(logs.records), 1)

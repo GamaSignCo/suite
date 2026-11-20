@@ -5,13 +5,19 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, PropertyMock, patch
 
 import frappe
-from frappe.core.doctype.file.file_v2 import FileV2
 from frappe.tests import IntegrationTestCase
 
 from suite.drive.overrides.file import File
 from suite.drive.utils import WRITER_CONTENT_DOCTYPE
 from suite.drive.utils.files import S3_URL_PREFIX, FileManager, get_s3_key, get_s3_url, storage_key
 from suite.tests.utils import ensure_user
+
+try:
+    from frappe.core.doctype.file.file_v2 import FileV2
+except ModuleNotFoundError as error:
+    if error.name != "frappe.core.doctype.file.file_v2":
+        raise
+    FileV2 = None
 
 OWNER = "drive-blob-owner@example.com"
 OTHER_USER = "drive-blob-other@example.com"
@@ -319,6 +325,7 @@ class TestPermanentDeleteOfASharedBlob(IntegrationTestCase):
 
         self.assertTrue(stored.exists())
 
+    @unittest.skipIf(FileV2 is None, "This Frappe installation does not provide storage v2")
     def test_purging_on_storage_v2_keeps_a_blob_a_live_file_still_uses(self):
         kept, deleted = self.make_twins()
         kept.db_set("file_url", kept.file_url.lstrip("/"))

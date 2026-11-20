@@ -68,6 +68,12 @@ class TestDriveFilesAPI(IntegrationTestCase):
         ensure_user(OWNER)
         ensure_user(OTHER_USER)
         ensure_user(MEMBER)
+        from frappe.core.api.file import create_new_folder
+
+        for folder in APP_FOLDERS:
+            if not frappe.db.exists("File", folder):
+                parent, title = folder.rsplit("/", 1)
+                create_new_folder(title, parent)
         with cls.set_user(OWNER):
             cls.home = get_user_folder(OWNER).name
 
@@ -715,6 +721,41 @@ class TestDriveFilesAPI(IntegrationTestCase):
         with self.set_user(OTHER_USER), self.assertRaises(frappe.PermissionError):
             self.new_file_with_url(fetch_url)
 
+    def test_shared_private_file_absolute_url_passes_access_validation(self):
+        with self.set_user(OWNER):
+            shared = self.upload(b"shared absolute URL contents", "shared-absolute.txt")
+            shared.share(user=MEMBER, read=1)
+        absolute_url = get_url() + "/" + shared.file_url.lstrip("/")
+
+        with self.set_user(MEMBER):
+            candidate = frappe.get_doc(
+                {"doctype": "File", "file_name": "shared-copy.txt", "file_url": absolute_url, "is_private": 1}
+            )
+            candidate.validate_private_file_access()
+
+        self.assertEqual(candidate.file_url, absolute_url)
+
+    def test_guest_cannot_adopt_a_private_file_even_with_permissions_ignored(self):
+        with self.set_user(OWNER):
+            secret = self.upload(b"guest must not read this", "guest-private.txt")
+        absolute_url = get_url() + "/" + secret.file_url.lstrip("/")
+
+        with self.set_user("Guest"):
+            candidate = frappe.get_doc(
+                {"doctype": "File", "file_name": "guest-copy.txt", "file_url": absolute_url, "is_private": 1}
+            )
+            candidate.flags.ignore_permissions = True
+            with self.assertRaises(frappe.PermissionError):
+                candidate.validate_private_file_access()
+
+    def test_external_fetch_shaped_url_remains_an_external_url(self):
+        external_url = "https://files.example.test" + get_s3_url("unheld/external.pdf")
+
+        with self.set_user(OTHER_USER):
+            added = self.new_file_with_url(external_url)
+
+        self.assertEqual(added.file_url, external_url)
+
     def test_link_must_be_a_web_address(self):
         with self.set_user(OWNER):
             secret = self.upload(b"linked secret", "linked.txt")
@@ -1003,6 +1044,7 @@ class TestDriveFilesAPI(IntegrationTestCase):
                 "notes",
                 "Document",
                 "frappe_doc",
+                b"writer storage fixture" * 1024,
                 content_doctype=WRITER_CONTENT_DOCTYPE,
                 content_docname=writer_doc.name,
             )

@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 
 import frappe
@@ -190,8 +191,6 @@ class TestWebDAVPut(IntegrationTestCase):
         response = self._put(f"/dav/Home/{self.base_name}/new.txt", body)
         self.assertEqual(response.status_code, 201)
 
-        import hashlib
-
         expected_hash = hashlib.sha256(body).hexdigest()
         self.assertEqual(response.headers["ETag"], f'"sha256-{expected_hash[:32]}"')
 
@@ -206,6 +205,26 @@ class TestWebDAVPut(IntegrationTestCase):
         self.assertEqual(manager.get_local_path(row.file_url).read_bytes(), body)
         # parent rollup grew
         self.assertEqual(frappe.db.get_value("File", self.base.name, "file_size"), len(body))
+
+    def test_put_create_runs_upload_hooks_after_blob_promotion(self):
+        from unittest.mock import patch
+
+        from suite.drive.webdav import put as put_module
+
+        body = b"hook sees these bytes"
+        observed = []
+
+        def observe(file_name, content_hash):
+            row = frappe.get_doc("File", file_name)
+            observed.append((FileManager().get_local_path(row.file_url).read_bytes(), content_hash))
+
+        with patch.object(put_module, "_run_after_upload_hooks", side_effect=observe) as hook:
+            response = self._put(f"/dav/Home/{self.base_name}/hooked.txt", body)
+            self.assertEqual(response.status_code, 201)
+            hook.assert_not_called()
+            frappe.db.commit()
+
+        self.assertEqual(observed, [(body, hashlib.sha256(body).hexdigest())])
 
     def test_put_rolls_size_up_the_ancestor_chain(self):
         with self.set_user(OWNER):
@@ -224,6 +243,23 @@ class TestWebDAVPut(IntegrationTestCase):
         self._put(f"/dav/Home/{self.base_name}/{sub.file_name}/a.txt", b"123")
         self.assertEqual(frappe.db.get_value("File", sub.name, "file_size"), 3)
         self.assertEqual(frappe.db.get_value("File", self.base.name, "file_size"), 3)
+
+    def test_size_rollup_locks_each_ancestor(self):
+        from unittest.mock import patch
+
+        from suite.drive.utils import apply_file_size_delta
+
+        real_get_value = frappe.db.get_value
+        with patch.object(frappe.db, "get_value", wraps=real_get_value) as get_value:
+            apply_file_size_delta(self.base.name, 1)
+
+        ancestor_reads = [
+            call
+            for call in get_value.call_args_list
+            if len(call.args) >= 3 and call.args[0] == "File" and call.args[2] == "folder"
+        ]
+        self.assertTrue(ancestor_reads)
+        self.assertTrue(all(call.kwargs.get("for_update") for call in ancestor_reads))
 
     def test_put_unreadable_target_hidden_as_404(self):
         # the read-gate must run before preconditions/locks/the 405 collection
@@ -278,6 +314,29 @@ class TestWebDAVPut(IntegrationTestCase):
         self.assertTrue(
             frappe.db.exists("Drive Entity Activity Log", {"entity": target.name, "action_type": "edit"})
         )
+
+    def test_put_overwrite_runs_upload_hooks_after_blob_promotion(self):
+        from unittest.mock import patch
+
+        from suite.drive.webdav import put as put_module
+
+        with self.set_user(OWNER):
+            target = write_file_fixture(self.base.name, "hooked.txt", b"before")
+        body = b"after"
+        observed = []
+
+        def observe(file_name, content_hash):
+            row = frappe.get_doc("File", file_name)
+            observed.append((FileManager().get_local_path(row.file_url).read_bytes(), content_hash))
+
+        with patch.object(put_module, "_run_after_upload_hooks", side_effect=observe) as hook:
+            response = self._put(f"/dav/Home/{self.base_name}/hooked.txt", body)
+            self.assertEqual(response.status_code, 204)
+            hook.assert_not_called()
+            frappe.db.commit()
+
+        self.assertEqual(target.name, self._resolve(f"Home/{self.base_name}/hooked.txt").entity.name)
+        self.assertEqual(observed, [(body, hashlib.sha256(body).hexdigest())])
 
     def test_put_succeeds_when_thumbnail_fails(self):
         # thumbnails are cosmetic: once the bytes and metadata are committed
@@ -371,8 +430,8 @@ class TestWebDAVPut(IntegrationTestCase):
     def test_put_overwrite_promotion_failure_reverts_metadata(self):
         # if the commit-time promotion itself fails, the transaction is
         # already committed — compensation must step the metadata and rollup
-        # back to match the unchanged bytes; Frappe logs failed post-commit
-        # callbacks because the database transaction is already durable
+        # back to match the unchanged bytes. The failed promotion propagates
+        # after compensation so the caller cannot mistake it for success.
         from unittest.mock import patch
 
         with self.set_user(OWNER):
@@ -382,7 +441,7 @@ class TestWebDAVPut(IntegrationTestCase):
 
         response = self._put(f"/dav/Home/{self.base_name}/doc.txt", b"v2!")
         self.assertEqual(response.status_code, 204)
-        with patch("os.replace", side_effect=OSError):
+        with patch("os.replace", side_effect=OSError), self.assertRaises(OSError):
             frappe.db.commit()
 
         self.assertEqual(blob_path.read_bytes(), b"version-one")
@@ -404,7 +463,7 @@ class TestWebDAVPut(IntegrationTestCase):
         self.assertEqual(response.status_code, 201)
         row = self._resolve(f"Home/{self.base_name}/ghost.txt").entity
         blob_path = FileManager().get_local_path(row.file_url)
-        with patch("os.replace", side_effect=OSError):
+        with patch("os.replace", side_effect=OSError), self.assertRaises(OSError):
             frappe.db.commit()
 
         self.assertFalse(frappe.db.exists("File", row.name))
@@ -431,7 +490,7 @@ class TestWebDAVPut(IntegrationTestCase):
             frappe.db.set_value("File", target.name, {"file_size": 7, "content_hash": "newer"})
             raise OSError
 
-        with patch("os.replace", side_effect=newer_write_then_fail):
+        with patch("os.replace", side_effect=newer_write_then_fail), self.assertRaises(OSError):
             frappe.db.commit()
 
         # the newer write survives untouched...
@@ -460,7 +519,7 @@ class TestWebDAVPut(IntegrationTestCase):
             frappe.db.set_value("File", row.name, {"content_hash": "newer"})
             raise OSError
 
-        with patch("os.replace", side_effect=newer_write_then_fail):
+        with patch("os.replace", side_effect=newer_write_then_fail), self.assertRaises(OSError):
             frappe.db.commit()
 
         self.assertTrue(frappe.db.exists("File", row.name))
@@ -493,6 +552,7 @@ class TestWebDAVPut(IntegrationTestCase):
             patch("os.replace", side_effect=OSError),
             patch.object(put_module, "apply_file_size_delta", side_effect=frappe.QueryTimeoutError),
             patch("frappe.enqueue", side_effect=RuntimeError),
+            self.assertRaises(OSError),
         ):
             frappe.db.commit()
         frappe.db.rollback()  # a later rollback must not erase the durable repair record
@@ -540,6 +600,7 @@ class TestWebDAVPut(IntegrationTestCase):
             patch("frappe.enqueue") as enqueue_mock,
             # the stderr rung fires; keep it off the runner's console
             contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(OSError),
         ):
             frappe.db.commit()
         frappe.db.rollback()  # a later rollback must not erase the durable repair record
@@ -574,7 +635,7 @@ class TestWebDAVPut(IntegrationTestCase):
             blob_path.write_bytes(b"v2!")
             raise OSError
 
-        with patch("os.replace", side_effect=identical_winner_then_fail):
+        with patch("os.replace", side_effect=identical_winner_then_fail), self.assertRaises(OSError):
             frappe.db.commit()
 
         # the winner's write stands: claim, bytes and accounting untouched
@@ -621,7 +682,7 @@ class TestWebDAVPut(IntegrationTestCase):
             twin_staged.write_bytes(b"v2!")
             raise OSError
 
-        with patch("os.replace", side_effect=twin_committed_then_fail):
+        with patch("os.replace", side_effect=twin_committed_then_fail), self.assertRaises(OSError):
             frappe.db.commit()
 
         # no restore: claim, delta and the staged twin all stand
@@ -681,6 +742,7 @@ class TestWebDAVPut(IntegrationTestCase):
 
         with (
             patch("os.replace", side_effect=twin_commits_then_move_lands_then_fail),
+            self.assertRaises(OSError),
         ):
             frappe.db.commit()
 
@@ -719,7 +781,7 @@ class TestWebDAVPut(IntegrationTestCase):
             bumped.append(frappe.db.get_value("File", target.name, "modified"))
             raise OSError
 
-        with patch("os.replace", side_effect=rename_then_fail):
+        with patch("os.replace", side_effect=rename_then_fail), self.assertRaises(OSError):
             frappe.db.commit()
 
         # content claim and rollup reverted to match the unchanged bytes...
@@ -762,7 +824,7 @@ class TestWebDAVPut(IntegrationTestCase):
             apply_file_size_delta(sub.name, size_now)
             raise OSError
 
-        with patch("os.replace", side_effect=move_then_fail):
+        with patch("os.replace", side_effect=move_then_fail), self.assertRaises(OSError):
             frappe.db.commit()
 
         self.assertEqual(frappe.db.get_value("File", target.name, "folder"), sub.name)
@@ -789,7 +851,7 @@ class TestWebDAVPut(IntegrationTestCase):
             ).insert(ignore_permissions=True)
             raise OSError
 
-        with patch("os.replace", side_effect=link_then_fail):
+        with patch("os.replace", side_effect=link_then_fail), self.assertRaises(OSError):
             frappe.db.commit()
 
         self.assertFalse(frappe.db.exists("File", row.name))
@@ -828,7 +890,7 @@ class TestWebDAVPut(IntegrationTestCase):
             apply_file_size_delta(dest.name, size_now)
             raise OSError
 
-        with patch("os.replace", side_effect=move_then_fail):
+        with patch("os.replace", side_effect=move_then_fail), self.assertRaises(OSError):
             frappe.db.commit()
 
         self.assertEqual(frappe.db.get_value("File", target.name, "file_size"), len(b"version-one"))
@@ -907,7 +969,7 @@ class TestWebDAVPut(IntegrationTestCase):
             apply_file_size_delta(self.base.name, -size_now)
             raise OSError
 
-        with patch("os.replace", side_effect=trash_then_fail):
+        with patch("os.replace", side_effect=trash_then_fail), self.assertRaises(OSError):
             frappe.db.commit()
 
         # content claim stepped back, so a restore-from-trash is consistent
@@ -938,7 +1000,7 @@ class TestWebDAVPut(IntegrationTestCase):
             frappe.db.set_value("File", target.name, "file_modified", frappe.utils.now_datetime())
             raise OSError
 
-        with patch("os.replace", side_effect=touch_then_fail):
+        with patch("os.replace", side_effect=touch_then_fail), self.assertRaises(OSError):
             frappe.db.commit()
 
         self.assertEqual(frappe.db.get_value("File", target.name, "file_size"), len(b"version-one"))
@@ -1028,6 +1090,8 @@ class TestWebDAVPut(IntegrationTestCase):
         # bounded wait must fall through and let the overwrite recreate it
         from unittest.mock import patch
 
+        from suite.drive.webdav import put as put_module
+
         with self.set_user(OWNER):
             target = write_file_fixture(self.base.name, "doc.txt", b"version-one")
         blob_path = FileManager().get_local_path(target.file_url)
@@ -1037,7 +1101,11 @@ class TestWebDAVPut(IntegrationTestCase):
 
         blob_path.unlink()  # the blob is simply gone; nobody is mid-flight
 
-        with patch("time.sleep") as waited, patch("frappe.enqueue") as queued:
+        with (
+            patch("time.sleep") as waited,
+            patch("frappe.enqueue") as queued,
+            patch.object(put_module, "_run_after_upload_hooks") as upload_hook,
+        ):
             frappe.db.commit()  # runs the swap
 
         self.assertEqual(waited.call_count, 3)
@@ -1046,6 +1114,7 @@ class TestWebDAVPut(IntegrationTestCase):
         # the timed-out wait hands a settlement check to a worker — a peer
         # stalled beyond the wait would surface exactly here
         self.assertEqual(queued.call_count, 1)
+        upload_hook.assert_called_once_with(target.name, hashlib.sha256(b"v2!").hexdigest())
 
     def test_put_swap_settlement_finishes_a_delayed_move(self):
         # a mover stalled past the in-request waits commits eventually; the
@@ -1598,6 +1667,7 @@ class TestWebDAVPut(IntegrationTestCase):
             patch("frappe.log_error", side_effect=broken_suite_log_error),
             patch("frappe.enqueue", side_effect=RuntimeError),
             contextlib.redirect_stderr(err),
+            self.assertRaises(OSError),
         ):
             frappe.db.commit()
 
@@ -1636,6 +1706,7 @@ class TestWebDAVPut(IntegrationTestCase):
         with (
             patch("os.replace", side_effect=OSError),
             patch.object(put_module, "apply_file_size_delta", side_effect=flaky_delta),
+            self.assertRaises(OSError),
         ):
             frappe.db.commit()
 
@@ -1667,6 +1738,7 @@ class TestWebDAVPut(IntegrationTestCase):
             patch("os.replace", side_effect=OSError),
             patch.object(put_module, "apply_file_size_delta", side_effect=frappe.QueryTimeoutError),
             patch("frappe.enqueue") as enqueue_mock,
+            self.assertRaises(OSError),
         ):
             frappe.db.commit()
         frappe.db.rollback()  # a later rollback must not erase the durable repair record
@@ -2019,9 +2091,17 @@ class TestWebDAVPutS3(IntegrationTestCase):
         # the rollback reaper must be armed the moment the object exists: a
         # failure between the upload and the commit (here the thumbnail
         # source rename) otherwise strands an unreferenced object forever
+        import os
         from unittest.mock import patch
 
-        with patch("os.rename", side_effect=OSError), self.assertRaises(OSError):
+        rename = os.rename
+
+        def fail_thumbnail_rename(source, destination):
+            if str(destination).endswith(".thumbsrc"):
+                raise OSError("Thumbnail source promotion failed")
+            return rename(source, destination)
+
+        with patch("os.rename", side_effect=fail_thumbnail_rename), self.assertRaises(OSError):
             self._put(f"/dav/Home/{self.base_name}/pixel.png", PIXEL_PNG)
 
         frappe.db.rollback()  # what dispatch does on any handler exception

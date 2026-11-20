@@ -148,6 +148,7 @@ class TestWebDAVDispatch(IntegrationTestCase):
     def test_unexpected_handler_error_maps_to_500_and_logs_durably(self):
         from suite.drive.webdav import dispatch as dispatch_module
 
+        cleanup_user = frappe.session.user
         log_filter = {"method": "WebDAV PROPFIND /dav/Home"}
         delete_error_logs(log_filter)
         try:
@@ -162,4 +163,5 @@ class TestWebDAVDispatch(IntegrationTestCase):
             frappe.db.rollback()
             self.assertTrue(error_logs(log_filter))
         finally:
+            frappe.set_user(cleanup_user)
             delete_error_logs(log_filter)
