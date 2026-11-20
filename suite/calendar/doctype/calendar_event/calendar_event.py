@@ -537,6 +537,8 @@ def update_calendar_event(
     client = get_account_client(account)
     # Read before the write: moving a series moves the occurrences its overrides are keyed by.
     stored = (jmap_events.get_events(client, [id]) or [{}])[0]
+    if calendar_ids is None:
+        event["calendar_ids"] = [key for key, enabled in stored.get("calendarIds", {}).items() if enabled]
     title = _("Calendar Event Update Error")
     try:
         response = jmap_events.update_events(
