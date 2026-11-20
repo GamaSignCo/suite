@@ -46,7 +46,7 @@ def jmap_server_reporting(accounts: dict[str, dict]):
 # link-field test record dependencies are recursively loaded
 # Use these module variables to add/remove to/from that list
 EXTRA_TEST_RECORD_DEPENDENCIES = []  # eg. ["User"]
-IGNORE_TEST_RECORD_DEPENDENCIES = []  # eg. ["User"]
+IGNORE_TEST_RECORD_DEPENDENCIES = ["User"]
 
 
 class IntegrationTestUserSettings(IntegrationTestCase):

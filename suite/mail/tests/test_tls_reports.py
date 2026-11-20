@@ -6,8 +6,6 @@ import frappe
 from suite.mail.api import admin
 from suite.mail.tests.test_suite_cloud_directory import DOMAIN, SuiteCloudTestCase
 
-EXTRA_TEST_RECORD_DEPENDENCIES = ["User"]  # test1@example.com, a member who is no admin
-
 
 class TestTlsReports(SuiteCloudTestCase):
     def test_reports_and_summary_come_from_suite_cloud(self) -> None:
@@ -87,8 +85,17 @@ class TestTlsReports(SuiteCloudTestCase):
         self.assertEqual(self.fake.calls, [])  # nothing reached Suite Cloud
 
     def test_reads_need_an_admin(self) -> None:
+        member = frappe.get_doc(
+            {
+                "doctype": "User",
+                "email": f"tls-member-{frappe.generate_hash(length=12)}@example.com",
+                "first_name": "TLS Member",
+                "send_welcome_email": 0,
+                "roles": [{"role": "Suite User"}],
+            }
+        ).insert(ignore_permissions=True)
         report = self.fake.add_tls_report(DOMAIN)
-        for user in ("test1@example.com", "Guest"):
+        for user in (member.name, "Guest"):
             with self.set_user(user):
                 self.assertRaises(frappe.PermissionError, admin.get_tls_summary)
                 self.assertRaises(frappe.PermissionError, admin.get_tls_reports)
