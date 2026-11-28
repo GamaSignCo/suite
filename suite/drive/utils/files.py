@@ -23,6 +23,7 @@ from . import STATUS_ACTIVE, STATUS_REMOVED, get_root_folder
 S3_URL_PREFIX = "/api/method/suite.drive.api.s3.fetch?path="
 # Sidecar directories under the Drive root, beside the mirrored tree.
 TRASH_PREFIX = ".trash"
+THUMBNAIL_EXCLUDED_EXTENSIONS = frozenset({".dwg", ".dxf", ".cdr"})
 
 
 class FileManager:
@@ -67,6 +68,9 @@ class FileManager:
         return wrapper
 
     def can_create_thumbnail(self, file):
+        filename = getattr(file, "file_name", None) or getattr(file, "file_url", None) or ""
+        if Path(filename).suffix.lower() in THUMBNAIL_EXCLUDED_EXTENSIONS:
+            return False
         # Only images, videos and PDFs get thumbnails.
         if not getattr(file, "mime_type", None):
             return False

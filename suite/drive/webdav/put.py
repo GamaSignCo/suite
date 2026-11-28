@@ -175,7 +175,13 @@ def _create(ctx: DavContext, resolved, scratch: Path, size: int, sha256: str) ->
     )
     # the storage form of the url — disk path and S3 key derive from it, and
     # neither can be recovered from the fetch-url rewrite by get_s3_key
-    blob = frappe._dict(name=drive_file.name, file_url=drive_file.file_url, mime_type=mime_type)
+    # S3 generation keys do not retain the original filename's extension.
+    blob = frappe._dict(
+        name=drive_file.name,
+        file_name=drive_file.file_name,
+        file_url=drive_file.file_url,
+        mime_type=mime_type,
+    )
 
     def undo(current):
         # compensation for a promotion that failed after commit: without the
