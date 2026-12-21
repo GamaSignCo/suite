@@ -143,10 +143,9 @@ class _Copier:
 
     def _copy_folder(self, node: frappe._dict, new_parent: frappe._dict, new_name: str) -> int:
         manager = self.manager
-        path = manager.create_folder(
-            frappe._dict(file_name=new_name, parent_path=Path(storage_key(new_parent.file_url or "")))
+        target = create_drive_file(
+            new_name, new_parent.name, "Folder", lambda doc: manager.create_folder(doc)
         )
-        target = create_drive_file(new_name, new_parent.name, "Folder", path)
         target_row = frappe._dict(name=target.name, file_url=target.file_url, is_folder=1)
         # track the folder too, so a mid-copy failure's cleanup removes its
         # storage marker (an empty S3 object) and not just the copied files
@@ -173,9 +172,12 @@ class _Copier:
         deadprops.copy_props(source_name, target_name)
 
     def cleanup(self) -> None:
-        for blob in self.created_blobs:
+        for blob in reversed(self.created_blobs):
             try:
-                self.manager.delete_file(blob)
+                if blob.get("is_folder"):
+                    self.manager.discard_created_folder(blob)
+                else:
+                    self.manager.delete_file(blob)
             except Exception:
                 pass
 

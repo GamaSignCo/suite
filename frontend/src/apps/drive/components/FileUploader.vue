@@ -95,8 +95,11 @@ function NonMergeMode(file) {
   return s
 }
 onMounted(() => {
+  const content = document.querySelector('div#dropzone')
+  // Short folders do not fill ScrollArea's intrinsic-height content wrapper.
+  const dropTarget = content.closest('[data-slot="scroll-area-viewport"]') || content
   try {
-    const existing = Dropzone.forElement('div#dropzone')
+    const existing = Dropzone.forElement(dropTarget)
 
     if (existing) {
       dropzone.value = existing
@@ -104,7 +107,7 @@ onMounted(() => {
     }
   } catch {}
 
-  dropzone.value = new Dropzone('div#dropzone', {
+  dropzone.value = new Dropzone(dropTarget, {
     paramName: 'file',
     parallelUploads: 1,
     autoProcessQueue: false,

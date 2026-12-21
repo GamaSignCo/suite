@@ -40,6 +40,7 @@ from suite.drive.utils.files import (
     storage_key,
     stored_file_in_use,
 )
+from suite.drive.utils.storage_safety import StoragePathGuard, validate_folder_name, validate_new_folder
 
 
 class File(FrappeFile):
@@ -148,6 +149,7 @@ class File(FrappeFile):
         )
 
     def before_insert(self):
+        validate_new_folder(self)
         # Drive's upload flow owns storage; framework uploads keep core's flow.
         if not self.flags.file_created:
             super().before_insert()
@@ -176,7 +178,33 @@ class File(FrappeFile):
         # frappe protects Home and Attachments the same way
         if self.name == ROOT_FOLDER:
             frappe.throw("Cannot delete the Drive root folder.", frappe.PermissionError)
+        self.flags.drive_skip_original_delete = False
+        self.flags.drive_preserve_shared_attachment = False
+        if not self._not_in_disk():
+            manager = self.manager
+            local_trash = (
+                not manager.s3_enabled
+                and not manager.flat
+                and (self.status != STATUS_ACTIVE or self._inside_local_trash(manager))
+            )
+            self.flags.drive_skip_original_delete = local_trash
+            if not manager.flat and not local_trash:
+                guard = StoragePathGuard(manager)
+                if self._shared_attachment_reference(guard):
+                    self.flags.drive_preserve_shared_attachment = True
+                else:
+                    guard.check(self)
         super().on_trash()
+
+    def _shared_attachment_reference(self, guard):
+        return bool(
+            self.status == STATUS_ACTIVE
+            and not self.is_folder
+            and self.attached_to_doctype
+            and self.attached_to_name
+            and not self.content_doctype
+            and guard.has_other_file_reference(self)
+        )
 
     def after_delete(self):
         if self.status == STATUS_REMOVED and not self._not_in_disk():
@@ -204,6 +232,7 @@ class File(FrappeFile):
     def on_rollback(self):
         if not self.flags.file_created or not self.file_url:
             return
+        StoragePathGuard(self.manager).check(self, deleting=True)
         path = Path(get_files_path(self.file_url, private=True))
         if not path.exists():
             return
@@ -362,6 +391,8 @@ class File(FrappeFile):
         # stays globally consistent: row first, folder rollups after.
         frappe.db.get_value("File", self.name, "name", for_update=True)
 
+        if not self._not_in_disk() and not self.manager.flat:
+            StoragePathGuard(self.manager).check(self)
         if new_parent == self.name:
             frappe.throw(
                 "Cannot move into itself",
@@ -391,6 +422,9 @@ class File(FrappeFile):
         self.flags.drive_disk_rename = True
 
         if new_parent != self.folder:
+            new_file_name = get_new_file_name(self.file_name, new_parent, self.is_folder, self.name)
+            if self.is_folder:
+                validate_folder_name(new_parent, new_file_name, exclude=self.name)
             old_folder_name = frappe.db.get_value("File", self.folder, "file_name")
             new_folder_name = frappe.db.get_value("File", new_parent, "file_name")
             full_name = frappe.db.get_value("User", frappe.session.user, "full_name")
@@ -406,7 +440,7 @@ class File(FrappeFile):
             update_file_size(self.folder, -self.file_size)
             update_file_size(new_parent, +self.file_size)
             self.folder = new_parent
-            self.file_name = get_new_file_name(self.file_name, new_parent, self.is_folder, self.name)
+            self.file_name = new_file_name
 
         # Update all the children's paths. Flat storage keys by id, so nothing on
         # disk or in any file_url depends on where a file sits in the tree.
@@ -433,6 +467,10 @@ class File(FrappeFile):
 
         if new_file_name == self.file_name:
             return self
+        if not self._not_in_disk() and not self.manager.flat:
+            StoragePathGuard(self.manager).check(self)
+        if self.is_folder:
+            validate_folder_name(self.folder, new_file_name, exclude=self.name)
         validate_filename(new_file_name, self.folder, self.file_type)
 
         full_name = frappe.db.get_value("User", {"name": frappe.session.user}, ["full_name"])
@@ -460,20 +498,74 @@ class File(FrappeFile):
         self.save()
 
     def permanent_delete(self):
+        self._permanent_delete(self.flags.get("drive_inside_trashed_directory"))
+
+    def _permanent_delete(self, inside_trashed_directory=None):
         write_access = user_has_permission(self, "write")
         parent_write_access = user_has_permission(self.folder, "write")
         if not (write_access or parent_write_access):
             frappe.throw("Not permitted", frappe.PermissionError)
-
-        delete_blob = not self._not_in_disk()
-        blob_is_trashed = self.status == STATUS_TRASHED and not self.manager.flat
+        if self.status == STATUS_REMOVED:
+            return
+        manager = self.manager
+        if inside_trashed_directory is None:
+            inside_trashed_directory = self._inside_local_trash(manager)
+        if (
+            not inside_trashed_directory
+            and self.status == STATUS_ACTIVE
+            and not self._not_in_disk()
+            and not manager.flat
+        ):
+            StoragePathGuard(manager).check(self)
+        # Active descendants moved with a local trashed directory. Their old URLs
+        # are restore destinations, not the blobs this deletion owns.
+        carried_by_parent = inside_trashed_directory and self.status != STATUS_TRASHED
+        delete_blob = not self._not_in_disk() and not carried_by_parent
+        blob_is_trashed = self.status == STATUS_TRASHED and not manager.flat
+        children_in_trash = inside_trashed_directory or (
+            self.is_folder and delete_blob and blob_is_trashed and not manager.s3_enabled
+        )
         self.status = STATUS_REMOVED
         if self.is_folder:
             for child in self.get_children():
-                child.permanent_delete()
+                previous = child.flags.get("drive_inside_trashed_directory")
+                child.flags.drive_inside_trashed_directory = children_in_trash
+                try:
+                    # Preserve downstream permission mixins on every child.
+                    child.permanent_delete()
+                finally:
+                    if previous is None:
+                        child.flags.pop("drive_inside_trashed_directory", None)
+                    else:
+                        child.flags.drive_inside_trashed_directory = previous
         self.save()
         if delete_blob:
             self._delete_blob_after_commit(blob_is_trashed)
+        elif carried_by_parent:
+            frappe.db.after_commit.add(lambda: manager.delete_thumbnail(self.name))
+
+    def _inside_local_trash(self, manager):
+        if manager.flat or manager.s3_enabled:
+            return False
+        parent, seen = self.folder, set()
+        while parent:
+            if parent in seen:
+                frappe.throw(
+                    "Repair the invalid folder ancestry before deleting this item.", frappe.ValidationError
+                )
+            seen.add(parent)
+            row = frappe.db.get_value(
+                "File", parent, ["folder", "is_folder", "status", "file_url", "content_doctype"], as_dict=True
+            )
+            if not row or not row.is_folder:
+                frappe.throw(
+                    "Repair the incomplete folder ancestry before deleting this item.", frappe.ValidationError
+                )
+            has_directory = row.file_url and row.content_doctype in (None, "", WRITER_CONTENT_DOCTYPE)
+            if row.status == STATUS_TRASHED and has_directory:
+                return True
+            parent = row.folder
+        return False
 
     def _delete_blob_after_commit(self, blob_is_trashed: bool):
         # frappe stores identical uploads once, so other rows can hold this blob; a
@@ -498,6 +590,19 @@ class File(FrappeFile):
         frappe.db.after_commit.add(delete_blob)
 
     def _delete_file_on_disk(self):
+        # A parent deletion removes its attachment row, not another document's shared bytes.
+        if self.flags.get("drive_preserve_shared_attachment"):
+            return
+        manager = self.manager
+        if not manager.flat and not manager.s3_enabled:
+            if self.status != STATUS_ACTIVE:
+                return
+            # Core defers this callback until parents may already be deleted.
+            skip_original = self.flags.get("drive_skip_original_delete")
+            if skip_original is None:
+                skip_original = self._inside_local_trash(manager)
+            if skip_original:
+                return
         # Run when a row is purged. The framework only spares a row with this exact
         # url and content hash, which misses a live row under another spelling.
         if stored_file_in_use(self.file_url, other_than=self.name):

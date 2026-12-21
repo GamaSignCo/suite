@@ -201,20 +201,11 @@ def create_folder(file_name: str, parent: str | None = None):
     validate_filename(file_name, parent, "Folder", error=f"Folder '{file_name}' already exists.")
 
     manager = FileManager()
-    path = manager.create_folder(
-        frappe._dict(
-            {
-                "file_name": file_name,
-                "parent_path": Path(storage_key(parent_doc.file_url or "")),
-            }
-        )
-    )
-
     return create_drive_file(
         file_name,
         parent,
         "Folder",
-        path,
+        lambda doc: manager.create_folder(doc),
     )
 
 
@@ -226,10 +217,13 @@ def ensure_path(fullpath, parent=None):
     :param parent: Optional starting folder (defaults to the user folder)
     :return: The name of the deepest folder
     """
+    from suite.drive.utils.storage_safety import lock_folder_namespace
+
     parts = Path(fullpath).parts
     current_parent = parent or get_user_folder().name
 
     for folder in parts[:-1]:
+        lock_folder_namespace(current_parent)
         exists = frappe.db.get_value(
             "File",
             {
@@ -239,6 +233,7 @@ def ensure_path(fullpath, parent=None):
                 "folder": current_parent,
             },
             "name",
+            for_update=True,
         )
         if not exists:
             # use the higher-level folder creation

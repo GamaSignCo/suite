@@ -182,10 +182,19 @@ class FileManager:
         Function to create a folder in the S3 bucket or on disk.
         """
         path = self.get_disk_path(entity)
+        from suite.drive.utils.storage_safety import StoragePathGuard
+
+        StoragePathGuard(self).check(entity, destination=str(path))
         if self.s3_enabled:
             self.conn.put_object(Bucket=self.bucket, Key=str(path) + "/", Body="")
         else:
-            (self.site_folder / path).mkdir(exist_ok=True)
+            try:
+                (self.site_folder / path).mkdir()
+            except FileExistsError:
+                frappe.throw(
+                    "The folder path already exists on disk. Repair its Drive record before reusing it.",
+                    frappe.ValidationError,
+                )
         return str(path) + "/"
 
     def get_file(self, entity, range_header=None, log=True):
@@ -415,7 +424,9 @@ class FileManager:
     def move_to_trash(self, entity):
         if not entity.file_url or entity.mime_type in ["frappe/slides", "link"]:
             return
+        from suite.drive.utils.storage_safety import StoragePathGuard
 
+        StoragePathGuard(self).check(entity)
         trash_path = self.__get_trash_path(entity)
         try:
             if self.s3_enabled:
@@ -446,7 +457,14 @@ class FileManager:
         """
         Restore a file from the trash.
         """
-        self.move(frappe._dict(file_url=self.__get_trash_path(entity)), entity.file_url)
+        self.move(
+            frappe._dict(
+                name=entity.name,
+                is_folder=entity.get("is_folder"),
+                file_url=str(self.__get_trash_path(entity)),
+            ),
+            entity.file_url,
+        )
 
     @_not_if_flat
     def move(self, entity, new_path: str | Path):
@@ -457,6 +475,15 @@ class FileManager:
         # normalize both ends to the actual backend key.
         src_key = storage_key(entity.file_url)
         dest_key = storage_key(new_path)
+        if src_key == dest_key:
+            return new_path
+        from suite.drive.utils.storage_safety import StoragePathGuard
+
+        guard = StoragePathGuard(self)
+        guard.check(entity)
+        guard.check(entity, destination=new_path)
+        if not self.s3_enabled and self.get_local_path(dest_key).exists():
+            frappe.throw("The destination already exists on disk.", frappe.ValidationError)
         try:
             if self.s3_enabled:
                 bucket = self.bucket
@@ -481,6 +508,9 @@ class FileManager:
         """Duplicate a blob (files only — folders go through create_folder).
         S3-to-S3 copies server-side; a local blob under an S3 config (framework
         adoptions) uploads to the target's key."""
+        from suite.drive.utils.storage_safety import StoragePathGuard
+
+        StoragePathGuard(self).check(target, destination=target.file_url)
         src_key = storage_key(source.file_url)
         dst_key = storage_key(target.file_url)
         if self.s3_enabled:
@@ -514,6 +544,9 @@ class FileManager:
             pass
 
     def delete_file(self, entity):
+        from suite.drive.utils.storage_safety import StoragePathGuard
+
+        StoragePathGuard(self).check(entity, deleting=True)
         if self.s3_enabled and not stored_on_disk(entity.file_url):
             try:
                 self.conn.delete_object(Bucket=self.bucket, Key=storage_key(entity.file_url))
@@ -541,8 +574,28 @@ class FileManager:
         else:
             (self.site_folder / thumbnail_path).unlink(missing_ok=True)
 
+    def discard_created_folder(self, entity):
+        """Remove a failed COPY's empty shell without recursive deletion."""
+        from suite.drive.utils.storage_safety import StoragePathGuard
+
+        StoragePathGuard(self).check(entity)
+        if self.s3_enabled:
+            self.conn.delete_object(Bucket=self.bucket, Key=storage_key(entity.file_url))
+        else:
+            try:
+                self.get_local_path(entity.file_url).rmdir()
+            except FileNotFoundError:
+                pass
+        self.delete_thumbnail(entity.name)
+
     def delete_from_trash(self, entity):
         trash_path = self.__get_trash_path(entity)
+        from suite.drive.utils.storage_safety import StoragePathGuard
+
+        StoragePathGuard(self).check(
+            frappe._dict(name=entity.name, is_folder=entity.get("is_folder"), file_url=str(trash_path)),
+            deleting=True,
+        )
         if self.s3_enabled:
             self.conn.delete_object(Bucket=self.bucket, Key=str(trash_path))
             return
@@ -631,7 +684,7 @@ def stored_on_disk(file_url):
 
     Framework-managed blobs (attachments, adopted uploads) keep their
     /private/files url and live on the site's disk even when Drive stores its
-    own blobs on S3 — those always carry S3_URL_PREFIX or a bare bucket key.
+        own blobs on S3 — those always carry S3_URL_PREFIX or a bare bucket key.
     """
     return storage_key(file_url).startswith("private/files/")
 

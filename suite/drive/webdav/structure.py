@@ -59,10 +59,7 @@ def handle_mkcol(ctx: DavContext) -> Response:
     # create_folder minus validate_filename: exact-name collision was already
     # ruled out by resolution, and the LIKE-count heuristic both over- and
     # under-detects for DAV semantics
-    path = ctx.manager.create_folder(
-        frappe._dict(file_name=name, parent_path=Path(storage_key(parent.file_url or "")))
-    )
-    create_drive_file(name, parent.name, "Folder", path)
+    create_drive_file(name, parent.name, "Folder", lambda doc: ctx.manager.create_folder(doc))
     return Response(status=201)
 
 
