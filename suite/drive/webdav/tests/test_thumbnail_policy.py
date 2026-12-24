@@ -58,9 +58,9 @@ class TestWebDAVThumbnailPolicy(unittest.TestCase):
         blob = stage.call_args.args[3]
         self.assertEqual(blob.file_name, "Türkçe çizim.DWG")
         self.assertEqual(blob.mime_type, "image/vnd.dwg")
-        self.assertFalse(FileManager.can_create_thumbnail(None, blob))
+        self.assertTrue(FileManager.can_create_thumbnail(None, blob))
 
-    def test_local_new_and_replace_put_keep_cad_bytes_without_thumbnail(self):
+    def test_local_new_and_replace_put_keep_cad_bytes_and_request_thumbnail(self):
         for replace in (False, True):
             with self.subTest(replace=replace), TemporaryDirectory() as directory:
                 manager = self.manager(directory, False)
@@ -81,11 +81,13 @@ class TestWebDAVThumbnailPolicy(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), b"new CAD bytes")
                 self.assertFalse(scratch.exists())
                 self.assertEqual(list((Path(directory) / "files/.putpending").iterdir()), [])
-                self.enqueue.assert_not_called()
+                self.enqueue.assert_called_once()
+                self.assertEqual(self.enqueue.call_args.kwargs["file_path"], str(target))
+                self.enqueue.reset_mock()
                 compensation.run.assert_not_called()
                 self.rollback.clear()
 
-    def test_s3_new_and_replace_put_skip_thumbnail_staging_and_preserve_generation(self):
+    def test_s3_new_and_replace_put_stage_only_embedded_previews_and_preserve_generation(self):
         for replace in (None, "previous-generation"):
             for filename in ("plan.dwg", "plan.DXF", "design.CDR"):
                 with self.subTest(replace=replace, filename=filename), TemporaryDirectory() as directory:
@@ -104,16 +106,17 @@ class TestWebDAVThumbnailPolicy(unittest.TestCase):
                         mime_type="image/vnd.dwg",
                     )
                     key = put._stage_s3_generation(manager, doc, scratch, "stored-key", replaces=replace)
-                    self.assertTrue(scratch.is_file())
-                    self.assertEqual(scratch.read_bytes(), b"new CAD bytes")
-                    self.assertFalse(scratch.with_name(scratch.name + ".thumbsrc").exists())
+                    staged = filename != "plan.DXF"
+                    source = scratch.with_name(scratch.name + ".thumbsrc") if staged else scratch
+                    self.assertEqual(source.read_bytes(), b"new CAD bytes")
                     self.commit.pop()()
                     self.assertEqual(objects[key], b"new CAD bytes")
                     if replace:
                         self.assertNotIn(replace, objects)
                     else:
                         self.assertEqual(objects["previous-generation"], b"old CAD bytes")
-                    self.enqueue.assert_not_called()
+                    self.assertEqual(self.enqueue.call_count, int(staged))
+                    self.enqueue.reset_mock()
                     self.rollback.clear()
 
     def test_s3_rollback_discards_only_the_uncommitted_generation(self):

@@ -3,6 +3,7 @@ import posixpath
 import shutil
 import unicodedata
 from contextlib import contextmanager
+from functools import cache
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote, unquote
@@ -19,11 +20,24 @@ from werkzeug.http import dump_options_header
 from suite.drive.locks.distributed_lock import DistributedLock
 
 from . import STATUS_ACTIVE, STATUS_REMOVED, get_root_folder
+from .design_preview import EMBEDDED, extension, read_preview
 
 S3_URL_PREFIX = "/api/method/suite.drive.api.s3.fetch?path="
 # Sidecar directories under the Drive root, beside the mirrored tree.
 TRASH_PREFIX = ".trash"
-THUMBNAIL_EXCLUDED_EXTENSIONS = frozenset({".dwg", ".dxf", ".cdr"})
+
+
+@cache
+def _enable_heif():
+    from pillow_heif import register_heif_opener
+
+    register_heif_opener()
+
+
+def open_preview_image(source, filename, mime_type):
+    if mime_type in ("image/heic", "image/heif") or Path(filename or "").suffix.lower() in (".heic", ".heif"):
+        _enable_heif()
+    return Image.open(source)
 
 
 class FileManager:
@@ -68,10 +82,11 @@ class FileManager:
         return wrapper
 
     def can_create_thumbnail(self, file):
-        filename = getattr(file, "file_name", None) or getattr(file, "file_url", None) or ""
-        if Path(filename).suffix.lower() in THUMBNAIL_EXCLUDED_EXTENSIONS:
+        suffix = extension(file)
+        if suffix in EMBEDDED:
+            return True
+        if suffix == ".dxf":
             return False
-        # Only images, videos and PDFs get thumbnails.
         if not getattr(file, "mime_type", None):
             return False
         return file.mime_type.startswith(("image", "video")) or file.mime_type == "application/pdf"
@@ -112,9 +127,18 @@ class FileManager:
 
         try:
             with DistributedLock(file_path, exclusive=False):
-                if file.mime_type.startswith("image"):
-                    with Image.open(file_path).convert("RGB") as image:
-                        image = ImageOps.exif_transpose(image)
+                suffix = extension(file)
+                if suffix in EMBEDDED:
+                    image = read_preview(file_path, suffix)
+                    if image is None:
+                        if self.s3_enabled:
+                            os.remove(file_path)
+                        self.delete_thumbnail(file.name)
+                        return
+                    image.save(disk_path, format="webp")
+                elif file.mime_type.startswith("image"):
+                    with open_preview_image(file_path, getattr(file, "file_name", None), file.mime_type) as original:
+                        image = ImageOps.exif_transpose(original).convert("RGB")
                         image.thumbnail((512, 512))
                         image.save(disk_path, format="webp")
                 elif file.mime_type.startswith("video"):

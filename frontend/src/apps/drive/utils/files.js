@@ -327,8 +327,9 @@ export function getThumbnailUrl(entity, view = 'list') {
   let src = ''
   if (isPresentation(entity)) src = getPresentationThumbnailUrl(entity)
   else if (external) src = view !== 'list' ? thumbnail : ''
-  else if (['Image', 'Video', 'PDF'].includes(file_type))
-    src = `/api/method/suite.drive.api.files.get_thumbnail?entity_name=${name}`
+  else if (!entity.is_folder && (['Image', 'Video', 'PDF'].includes(file_type)
+    || /\.(dwg|cdr|psd|dxf)$/i.test(entity.file_name || '')))
+    src = `/api/method/suite.drive.api.files.get_thumbnail?entity_name=${encodeURIComponent(name)}`
   return { src: src || fallback, fallback }
 }
 

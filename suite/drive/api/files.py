@@ -38,6 +38,7 @@ from suite.drive.utils import (
 )
 from suite.drive.utils import get_root_folder as drive_root
 from suite.drive.utils.api import prettify_file
+from suite.drive.utils.design_preview import EMBEDDED, extension
 from suite.drive.utils.files import (
     FileManager,
     content_disposition,
@@ -167,8 +168,10 @@ def get_thumbnail(entity_name: str):
     if not user_has_permission(drive_file, "read"):
         frappe.throw("No permission", frappe.PermissionError)
 
-    # Thumbnails only exist for these types; bail before touching storage otherwise.
-    if drive_file.is_folder or drive_file.file_type not in ("Image", "Video", "PDF"):
+    if drive_file.is_folder or (
+        drive_file.file_type not in ("Image", "Video", "PDF")
+        and extension(drive_file) not in EMBEDDED | {".dxf"}
+    ):
         return ""
 
     try:

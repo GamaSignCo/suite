@@ -23,7 +23,7 @@ vi.mock('@/apps/drive/utils/toasts.js', () => ({ toast: vi.fn() }))
 vi.mock('idb-keyval', () => ({ set: vi.fn() }))
 vi.mock('frappe-ui', () => ({ useFileUpload: () => ({}), toast: vi.fn() }))
 
-import { isDownloadable, openEntity, folderRoute } from './files'
+import { isDownloadable, openEntity, folderRoute, getThumbnailUrl } from './files'
 
 const location = { origin: 'http://localhost' }
 
@@ -46,6 +46,16 @@ const uploadedWordFile = {
   mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   content_doctype: null,
 }
+
+describe('design previews', () => {
+  it.each(['DWG', 'dxf', 'CDR', 'psd'])('uses the protected endpoint for %s', (ext) => {
+    const file = entity({ name: 'a&b', file_name: `plan.${ext}`, file_type: 'Unknown' })
+    const { src, fallback } = getThumbnailUrl(file)
+    expect(src).toBe('/api/method/suite.drive.api.files.get_thumbnail?entity_name=a%26b')
+    expect(getThumbnailUrl({ ...file, file_name: 'plan.dwg.bak' }).src).toBe(fallback)
+    expect(getThumbnailUrl({ ...file, is_folder: true }).src).not.toContain('get_thumbnail')
+  })
+})
 
 describe('isDownloadable', () => {
   it('allows an uploaded Word file but not a Writer document', () => {
