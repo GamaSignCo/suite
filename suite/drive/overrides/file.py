@@ -227,7 +227,14 @@ class File(FrappeFile):
             and self.content_doctype != ATTACHMENT_CONTENT_DOCTYPE
             and frappe.db.exists(self.content_doctype, self.content_docname)
         ):
-            frappe.delete_doc(self.content_doctype, self.content_docname, ignore_permissions=True)
+            if self.content_doctype == "Sheet":
+                from suite.sheets.trash import hard_delete_sheet
+
+                # Another backing File may still own this sheet.
+                if not File.get_for_doc("Sheet", self.content_docname):
+                    hard_delete_sheet(self.content_docname)
+            else:
+                frappe.delete_doc(self.content_doctype, self.content_docname, ignore_permissions=True)
 
     def on_rollback(self):
         if not self.flags.file_created or not self.file_url:

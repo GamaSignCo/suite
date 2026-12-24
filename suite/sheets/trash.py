@@ -48,6 +48,8 @@ def hard_delete_sheet(name: str) -> None:
     frappe.db.delete("Sheet Snapshot", {"sheet": name})
     frappe.db.delete("Sheet Op Log", {"sheet": name})
     frappe.db.delete("Sheet Seq", {"sheet": name})
+    frappe.db.delete("Sheet Collab State", {"sheet": name})
+    frappe.db.delete("Sheet Cell", {"parent_sheet": name})
     frappe.delete_doc("Sheet", name, ignore_permissions=True)
 
 
